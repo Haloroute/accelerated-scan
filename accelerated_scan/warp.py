@@ -105,8 +105,8 @@ def scan(gates: Tensor, tokens: Tensor) -> Tensor:
     where :math:`a_t` ("gates") and :math:`b_t` ("tokens") are sequences of vectors.
 
     Arguments:
-        gates (torch.Tensor): shape (B, C, T), must be contiguous. T must be a power of 2.
-        tokens (torch.Tensor): shape (B, C, T), must be contiguous. T must be a power of 2.
+        gates (torch.Tensor): shape (B, C, T), must be contiguous. T can be any length.
+        tokens (torch.Tensor): shape (B, C, T), must be contiguous. T can be any length.
 
     Returns:
         (torch.Tensor): shape (B, C, T)

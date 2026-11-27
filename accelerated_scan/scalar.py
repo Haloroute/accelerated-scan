@@ -81,7 +81,7 @@ def backward_scan(
         di = di + h0 * f
         tl.store(d_inputs + offset, di, mask=t < seqlen)
 
-        shifted_states = tl.load(states + offset - 1, mask=t > 0, other=0.0)
+        shifted_states = tl.load(states + offset - 1, mask=(t > 0) & (t < seqlen), other=0.0)
 
         df = shifted_states * di
         tl.store(d_forget + offset, df, mask=t < seqlen)

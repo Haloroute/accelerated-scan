@@ -1,4 +1,5 @@
 import functools
+import warnings
 
 import torch
 from torch import Tensor
@@ -95,9 +96,43 @@ def backward_scan(
 
 
 # ---------------------------------------------------------------------------
-# Specialized high-throughput kernels
+# Specialized high-throughput kernels (hardware-agnostic via @triton.autotune)
 # ---------------------------------------------------------------------------
 
+def _prune_short_2d_configs(configs, named_args, **kwargs):
+    block_t = kwargs.get("BLOCK_T", named_args.get("BLOCK_T", 512))
+    num_seqs = named_args.get("num_seqs", kwargs.get("num_seqs", 1))
+    pruned = [
+        cfg for cfg in configs
+        if cfg.kwargs["BLOCK_C"] * block_t <= 4096
+        and (num_seqs > 64 or cfg.kwargs["BLOCK_C"] <= 4)
+    ]
+    return pruned or configs[:1]
+
+
+_SHORT_2D_CONFIGS = [
+    triton.Config({"BLOCK_C": 1}, num_warps=2),
+    triton.Config({"BLOCK_C": 4}, num_warps=2),
+    triton.Config({"BLOCK_C": 8}, num_warps=4),
+    triton.Config({"BLOCK_C": 16}, num_warps=4),
+    triton.Config({"BLOCK_C": 32}, num_warps=4),
+    triton.Config({"BLOCK_C": 64}, num_warps=4),
+]
+
+_MULTI_1D_CONFIGS = [
+    triton.Config({"BLOCK": 512}, num_warps=4),
+    triton.Config({"BLOCK": 512}, num_warps=8),
+    triton.Config({"BLOCK": 1024}, num_warps=4),
+    triton.Config({"BLOCK": 1024}, num_warps=8),
+    triton.Config({"BLOCK": 2048}, num_warps=8),
+]
+
+
+@triton.autotune(
+    configs=_SHORT_2D_CONFIGS,
+    key=["BLOCK_T", "num_seqs_bucket"],
+    prune_configs_by={"early_config_prune": _prune_short_2d_configs},
+)
 @triton.jit
 def _fwd_short_2d(
     forget_ptr,
@@ -105,6 +140,7 @@ def _fwd_short_2d(
     states_ptr,
     num_seqs,
     seqlen,
+    num_seqs_bucket,
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
     FULL_T: tl.constexpr,
@@ -124,6 +160,11 @@ def _fwd_short_2d(
     tl.store(states_ptr + offs, h, mask=mask)
 
 
+@triton.autotune(
+    configs=_SHORT_2D_CONFIGS,
+    key=["BLOCK_T", "num_seqs_bucket"],
+    prune_configs_by={"early_config_prune": _prune_short_2d_configs},
+)
 @triton.jit
 def _bwd_short_2d(
     forget_ptr,
@@ -133,6 +174,7 @@ def _bwd_short_2d(
     d_f_ptr,
     num_seqs,
     seqlen,
+    num_seqs_bucket,
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
     FULL_T: tl.constexpr,
@@ -226,12 +268,18 @@ def _bwd_single_1d(
         tl.store(d_f_ptr + offs, ss * di, mask=mask)
 
 
+@triton.autotune(
+    configs=_MULTI_1D_CONFIGS,
+    key=["seqlen_bucket", "num_seqs_bucket"],
+)
 @triton.jit
 def _fwd_multi_1d(
     forget_ptr,
     inputs_ptr,
     states_ptr,
     seqlen,
+    seqlen_bucket,
+    num_seqs_bucket,
     BLOCK: tl.constexpr,
     VEC: tl.constexpr,
 ):
@@ -288,6 +336,10 @@ def _fwd_multi_1d(
         tl.store(states_ptr + offs, h + h0 * f_scan, mask=mask)
 
 
+@triton.autotune(
+    configs=_MULTI_1D_CONFIGS,
+    key=["seqlen_bucket", "num_seqs_bucket"],
+)
 @triton.jit
 def _bwd_multi_1d(
     forget_ptr,
@@ -296,6 +348,8 @@ def _bwd_multi_1d(
     d_in_ptr,
     d_f_ptr,
     seqlen,
+    seqlen_bucket,
+    num_seqs_bucket,
     BLOCK: tl.constexpr,
     VEC: tl.constexpr,
 ):
@@ -551,20 +605,38 @@ def _get_sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def _short_2d_params(block_t: int, num_seqs: int, is_fp32: bool, is_bwd: bool) -> tuple[int, int]:
+_WARNED_BF16_DEVICES: set[int] = set()
+
+
+def _maybe_warn_bf16(tensor: Tensor) -> None:
+    if tensor.dtype != torch.bfloat16:
+        return
+    dev_idx = tensor.device.index or 0
+    if dev_idx not in _WARNED_BF16_DEVICES:
+        major, _ = torch.cuda.get_device_capability(dev_idx)
+        if major < 8:
+            _WARNED_BF16_DEVICES.add(dev_idx)
+            warnings.warn(
+                f"bfloat16 on CUDA device {dev_idx} (SM {major}.x < 8.0) uses software emulation.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+
+def _num_seqs_bucket(num_seqs: int) -> int:
     if num_seqs <= 64:
-        return 1, (2 if block_t <= 64 else 4)
-    if not is_bwd:
-        if is_fp32:
-            table = {16: (16, 2), 32: (64, 4), 64: (32, 4), 128: (32, 4), 256: (8, 4), 512: (4, 2)}
-        else:
-            table = {16: (16, 4), 32: (32, 2), 64: (64, 4), 128: (8, 2), 256: (16, 8), 512: (4, 2)}
-    else:
-        if is_fp32:
-            table = {16: (32, 2), 32: (32, 4), 64: (32, 2), 128: (16, 2), 256: (8, 2), 512: (4, 2)}
-        else:
-            table = {16: (32, 4), 32: (32, 4), 64: (16, 2), 128: (32, 4), 256: (16, 2), 512: (8, 2)}
-    return table[block_t]
+        return 64
+    if num_seqs <= 1024:
+        return 1024
+    return 8192
+
+
+def _seqlen_bucket(seqlen: int) -> int:
+    if seqlen <= 4096:
+        return 4096
+    if seqlen <= 16384:
+        return 16384
+    return 65536
 
 
 def _use_decoupled(num_seqs: int, seqlen: int, device_index: int) -> bool:
@@ -606,15 +678,15 @@ def scalar_forward(forget: Tensor, inputs: Tensor) -> Tensor:
     states = torch.empty_like(inputs)
     num_seqs = B * C
     is_fp32 = forget.dtype == torch.float32
+    _maybe_warn_bf16(forget)
 
     if T <= 512:
         block_t = triton.next_power_of_2(max(T, 16))
-        block_c, nw = _short_2d_params(block_t, num_seqs, is_fp32, is_bwd=False)
-        grid = (triton.cdiv(num_seqs, block_c),)
+        grid = lambda meta: (triton.cdiv(num_seqs, meta["BLOCK_C"]),)
         _fwd_short_2d[grid](
-            forget, inputs, states, num_seqs, T,
-            BLOCK_C=block_c, BLOCK_T=block_t, FULL_T=(T == block_t),
-            num_warps=nw, enable_fp_fusion=False,
+            forget, inputs, states, num_seqs, T, _num_seqs_bucket(num_seqs),
+            BLOCK_T=block_t, FULL_T=(T == block_t),
+            enable_fp_fusion=False,
         )
     elif T <= 2048 and (T & (T - 1)) == 0:
         _fwd_single_1d[(num_seqs,)](
@@ -648,11 +720,10 @@ def scalar_forward(forget: Tensor, inputs: Tensor) -> Tensor:
             and (inputs.data_ptr() % 16 == 0)
             and (states.data_ptr() % 16 == 0)
         )
-        block = 512 if T <= 2048 else 1024
         _fwd_multi_1d[(num_seqs,)](
-            forget, inputs, states, T,
-            BLOCK=block, VEC=(vec if aligned16 else 1),
-            num_warps=8, enable_fp_fusion=False,
+            forget, inputs, states, T, _seqlen_bucket(T), _num_seqs_bucket(num_seqs),
+            VEC=(vec if aligned16 else 1),
+            enable_fp_fusion=False,
         )
 
     return states
@@ -687,15 +758,15 @@ def scalar_backward(states: Tensor, forget: Tensor, d_output: Tensor) -> tuple[T
     d_inputs = torch.empty_like(states)
     num_seqs = B * C
     is_fp32 = states.dtype == torch.float32
+    _maybe_warn_bf16(states)
 
     if T <= 512:
         block_t = triton.next_power_of_2(max(T, 16))
-        block_c, nw = _short_2d_params(block_t, num_seqs, is_fp32, is_bwd=True)
-        grid = (triton.cdiv(num_seqs, block_c),)
+        grid = lambda meta: (triton.cdiv(num_seqs, meta["BLOCK_C"]),)
         _bwd_short_2d[grid](
-            forget, states, d_output, d_inputs, d_forget, num_seqs, T,
-            BLOCK_C=block_c, BLOCK_T=block_t, FULL_T=(T == block_t),
-            num_warps=nw, enable_fp_fusion=False,
+            forget, states, d_output, d_inputs, d_forget, num_seqs, T, _num_seqs_bucket(num_seqs),
+            BLOCK_T=block_t, FULL_T=(T == block_t),
+            enable_fp_fusion=False,
         )
     elif T <= 2048:
         block = 1024 if T <= 1024 else 2048
@@ -729,11 +800,10 @@ def scalar_backward(states: Tensor, forget: Tensor, d_output: Tensor) -> tuple[T
             and (d_inputs.data_ptr() % 16 == 0)
             and (d_forget.data_ptr() % 16 == 0)
         )
-        block = 512 if is_fp32 else 2048
         _bwd_multi_1d[(num_seqs,)](
-            forget, states, d_output, d_inputs, d_forget, T,
-            BLOCK=block, VEC=(vec if aligned16 else 1),
-            num_warps=8, enable_fp_fusion=False,
+            forget, states, d_output, d_inputs, d_forget, T, _seqlen_bucket(T), _num_seqs_bucket(num_seqs),
+            VEC=(vec if aligned16 else 1),
+            enable_fp_fusion=False,
         )
 
     return d_forget, d_inputs

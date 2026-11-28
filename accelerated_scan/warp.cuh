@@ -1,6 +1,9 @@
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -795,7 +798,7 @@ __global__ void scan(
 }
 
 template <typename weight_t, int kNSteps, int kNWarpsPerBlock, bool kAligned16, bool kExactVec, bool kBackward, bool kReverse>
-__global__ void __launch_bounds__(kNWarpsPerBlock * 32, (kNWarpsPerBlock == 24) ? 2 : 1)
+__global__ void __launch_bounds__(kNWarpsPerBlock * 32, (kNWarpsPerBlock == 16) ? 2 : 1)
 scan_decoupled(
     const weight_t* __restrict__ gates,
     const weight_t* __restrict__ tokens,
@@ -803,6 +806,7 @@ scan_decoupled(
     const weight_t* __restrict__ output,
     weight_t* __restrict__ gateGradOut,
     TileState* __restrict__ allStates,
+    int* __restrict__ tileCounters,
     const int64_t dim_stride,
     const int seqlen,
     const int stateStride,
@@ -811,18 +815,27 @@ scan_decoupled(
     constexpr int kVecElems = VecTraits<weight_t>::kVecElems;
     constexpr int kTileLen = kNWarpsPerBlock * 32 * kNSteps;
     constexpr bool kStreamCS = kExactVec && !kBackward;
-    constexpr bool kEarlyO = kExactVec;
-    const int ready2 = genReady1 + 1;
+    constexpr bool kEarlyO = kExactVec && (kNSteps <= 4);
 
     __shared__ float warpLastGate[kNWarpsPerBlock];
     __shared__ float warpLastToken[kNWarpsPerBlock];
     __shared__ float warpExclGate[kNWarpsPerBlock];
     __shared__ float warpExclToken[kNWarpsPerBlock];
-    __shared__ float warpEdgeOutput[kNWarpsPerBlock];
+    __shared__ float warpEdgeOutput[kEarlyO ? kNWarpsPerBlock : 1];
     __shared__ float s_tileCarry;
+    __shared__ int s_tileIdx;
 
     const int64_t seqId = static_cast<int64_t>(blockIdx.y);
-    const int tileIdx = static_cast<int>(blockIdx.x);
+    if (threadIdx.x == 0) {
+        const int t = atomicAdd(&tileCounters[seqId], 1);
+        if (t == static_cast<int>(gridDim.x) - 1) {
+            atomicExch(&tileCounters[seqId], 0);
+        }
+        s_tileIdx = t;
+    }
+    __syncthreads();
+    const int tileIdx = s_tileIdx;
+
     const int64_t seqoffset = seqId * dim_stride;
     const int headPad = (kAligned16 && !kExactVec) ? static_cast<int>(seqoffset & (kVecElems - 1)) : 0;
     const int totalElems = headPad + seqlen;
@@ -837,10 +850,6 @@ scan_decoupled(
 
     const weight_t* __restrict__ seqGates = gates + seqoffset;
     const weight_t* __restrict__ seqTokens = tokens + seqoffset;
-    weight_t* __restrict__ seqResult = result + seqoffset;
-    const weight_t* __restrict__ seqOutput = kBackward ? (output + seqoffset) : nullptr;
-    weight_t* __restrict__ seqGateGradOut = kBackward ? (gateGradOut + seqoffset) : nullptr;
-    TileState* seqStates = allStates + seqId * stateStride;
 
     const int warpId = threadIdx.x / 32;
     const int laneId = threadIdx.x % 32;
@@ -925,10 +934,16 @@ scan_decoupled(
         exG = 1.0f;
         exT = 0.0f;
     }
+    #pragma unroll
+    for (int i = 0; i < kNSteps; ++i) {
+        localToken[i] = exT * localGate[i] + localToken[i];
+        localGate[i] = exG * localGate[i];
+    }
 
     float o[kNSteps];
     if constexpr (kBackward && kEarlyO) {
-        load_vec<weight_t, kNSteps, kAligned16, kExactVec, kStreamCS>(seqOutput, elemIdx, seqlen, 0.0f, o, fullChunk);
+        const weight_t* __restrict__ seqOutputEarly = output + seqoffset;
+        load_vec<weight_t, kNSteps, kAligned16, kExactVec, kStreamCS>(seqOutputEarly, elemIdx, seqlen, 0.0f, o, fullChunk);
         if (laneId == 0) {
             warpEdgeOutput[warpId] = o[kNSteps - 1];
         }
@@ -941,6 +956,8 @@ scan_decoupled(
     __syncthreads();
 
     if (warpId == 0) {
+        TileState* seqStates = allStates + static_cast<int64_t>(blockIdx.y) * stateStride;
+        const int ready2 = genReady1 + 1;
         float bg = (laneId < kNWarpsPerBlock) ? warpLastGate[laneId] : 1.0f;
         float bt = (laneId < kNWarpsPerBlock) ? warpLastToken[laneId] : 0.0f;
         constexpr int kWarpScanLim = (kNWarpsPerBlock <= 16) ? kNWarpsPerBlock : 32;
@@ -1076,18 +1093,22 @@ scan_decoupled(
     }
     __syncthreads();
 
+    const int64_t postSeqOffset = static_cast<int64_t>(blockIdx.y) * dim_stride;
+    weight_t* __restrict__ seqResult = result + postSeqOffset;
+
     const float tileCarry = s_tileCarry;
     const float prevWarpToken = tileCarry * warpExclGate[warpId] + warpExclToken[warpId];
-    const float h_in = prevWarpToken * exG + exT;
 
     float outVals[kNSteps];
     #pragma unroll
     for (int i = 0; i < kNSteps; ++i) {
-        outVals[i] = h_in * localGate[i] + localToken[i];
+        outVals[i] = prevWarpToken * localGate[i] + localToken[i];
     }
     store_vec<weight_t, kNSteps, kAligned16, kExactVec, kStreamCS>(seqResult, elemIdx, seqlen, outVals, fullChunk);
 
     if constexpr (kBackward) {
+        const weight_t* __restrict__ seqOutput = output + postSeqOffset;
+        weight_t* __restrict__ seqGateGradOut = gateGradOut + postSeqOffset;
         if constexpr (!kEarlyO) {
             load_vec<weight_t, kNSteps, kAligned16, kExactVec, kStreamCS>(seqOutput, elemIdx, seqlen, 0.0f, o, fullChunk);
         }
@@ -1095,8 +1116,15 @@ scan_decoupled(
         float oPrev;
         if (laneId < 31) {
             oPrev = oDn;
-        } else if (kEarlyO && warpId < kNWarpsPerBlock - 1) {
-            oPrev = warpEdgeOutput[warpId + 1];
+        } else if constexpr (kEarlyO) {
+            if (warpId < kNWarpsPerBlock - 1) {
+                oPrev = warpEdgeOutput[warpId + 1];
+            } else if (tileIdx == myTiles - 1) {
+                oPrev = 0.0f;
+            } else {
+                const int prevIdx = elemIdx - 1;
+                oPrev = (prevIdx >= 0 && prevIdx < seqlen) ? to_float(seqOutput[prevIdx]) : 0.0f;
+            }
         } else if (tileIdx == myTiles - 1 && warpId == kNWarpsPerBlock - 1) {
             oPrev = 0.0f;
         } else {
@@ -1192,70 +1220,38 @@ scan_decoupled(
         DISPATCH_SCAN_FLAGS(weight_t, kNSteps, kNWarps, false, false, kSingleChunk, grid, kNThreads, stream, gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse); \
     }
 
-#define DISPATCH_DECOUPLED_FLAGS(weight_t, kNSteps, kNWarps, kAligned16, kExactVec, grid, kNThreads, stream, gates, tokens, out, output, gateGradOut, allStates, dim_stride, seqlen, nTiles, genReady1, reverse) \
-    if (output) { \
-        scan_decoupled<weight_t, kNSteps, kNWarps, kAligned16, kExactVec, true, true><<<grid, kNThreads, 0, stream>>>( \
-            reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<const weight_t*>(output), \
-            reinterpret_cast<weight_t*>(gateGradOut), \
-            allStates, dim_stride, seqlen, nTiles, genReady1 \
-        ); \
-    } else if (reverse) { \
-        scan_decoupled<weight_t, kNSteps, kNWarps, kAligned16, kExactVec, false, true><<<grid, kNThreads, 0, stream>>>( \
-            reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
-            nullptr, nullptr, \
-            allStates, dim_stride, seqlen, nTiles, genReady1 \
-        ); \
-    } else { \
-        scan_decoupled<weight_t, kNSteps, kNWarps, kAligned16, kExactVec, false, false><<<grid, kNThreads, 0, stream>>>( \
-            reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>()), \
-            reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>()), \
-            nullptr, nullptr, \
-            allStates, dim_stride, seqlen, nTiles, genReady1 \
-        ); \
-    }
-
-#define DISPATCH_DECOUPLED(weight_t, kTileSteps, kTileWarps, aligned16, exactVec, grid, stream, gates, tokens, out, output, gateGradOut, allStates, dim_stride, seqlen, nTiles, genReady1, reverse) \
-    if (exactVec) { \
-        DISPATCH_DECOUPLED_FLAGS(weight_t, kTileSteps, kTileWarps, true, true, grid, kTileWarps * 32, stream, \
-            gates, tokens, out, output, gateGradOut, allStates, dim_stride, seqlen, nTiles, genReady1, reverse); \
-    } else if (aligned16) { \
-        DISPATCH_DECOUPLED_FLAGS(weight_t, kTileSteps, kTileWarps, true, false, grid, kTileWarps * 32, stream, \
-            gates, tokens, out, output, gateGradOut, allStates, dim_stride, seqlen, nTiles, genReady1, reverse); \
-    } else { \
-        DISPATCH_DECOUPLED_FLAGS(weight_t, kTileSteps, kTileWarps, false, false, grid, kTileWarps * 32, stream, \
-            gates, tokens, out, output, gateGradOut, allStates, dim_stride, seqlen, nTiles, genReady1, reverse); \
-    }
-
 struct DecoupledScratchEntry {
     int device = -1;
     cudaStream_t stream = nullptr;
     void* ptr = nullptr;
     size_t capBytes = 0;
+    int* counterPtr = nullptr;
+    size_t counterCapBytes = 0;
     int gen = 1;
 };
 
-static inline TileState* get_decoupled_states(
+static inline TileState* get_decoupled_scratch(
     int device,
     cudaStream_t stream,
-    size_t needBytes,
-    at::Tensor& fallbackHolder,
+    size_t needStateBytes,
+    size_t needCounterBytes,
+    at::Tensor& fallbackStateHolder,
+    at::Tensor& fallbackCounterHolder,
     const at::TensorOptions& opts,
-    int& genReady1
+    int& genReady1,
+    int*& outCounters
 ) {
     cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
     if (cudaStreamGetCaptureInfo(stream, &capStatus, nullptr) != cudaSuccess ||
         capStatus != cudaStreamCaptureStatusNone ||
-        needBytes > (16ULL << 20)) {
+        needStateBytes > (16ULL << 20)) {
         genReady1 = 1;
-        fallbackHolder = at::empty({static_cast<int64_t>((needBytes + 3) / 4)}, opts);
-        AT_CUDA_CHECK(cudaMemsetAsync(fallbackHolder.data_ptr(), 0, needBytes, stream));
-        return reinterpret_cast<TileState*>(fallbackHolder.data_ptr());
+        fallbackStateHolder = at::empty({static_cast<int64_t>((needStateBytes + 3) / 4)}, opts);
+        fallbackCounterHolder = at::empty({static_cast<int64_t>((needCounterBytes + 3) / 4)}, opts);
+        AT_CUDA_CHECK(cudaMemsetAsync(fallbackStateHolder.data_ptr(), 0, needStateBytes, stream));
+        AT_CUDA_CHECK(cudaMemsetAsync(fallbackCounterHolder.data_ptr(), 0, needCounterBytes, stream));
+        outCounters = reinterpret_cast<int*>(fallbackCounterHolder.data_ptr());
+        return reinterpret_cast<TileState*>(fallbackStateHolder.data_ptr());
     }
 
     static std::mutex mu;
@@ -1270,7 +1266,7 @@ static inline TileState* get_decoupled_states(
         }
     }
     if (!found && entries.size() < 32) {
-        entries.push_back(DecoupledScratchEntry{device, stream, nullptr, 0, 1});
+        entries.push_back(DecoupledScratchEntry{device, stream, nullptr, 0, nullptr, 0, 1});
         found = &entries.back();
     } else if (!found) {
         for (auto& e : entries) {
@@ -1283,19 +1279,22 @@ static inline TileState* get_decoupled_states(
     }
     if (!found) {
         genReady1 = 1;
-        fallbackHolder = at::empty({static_cast<int64_t>((needBytes + 3) / 4)}, opts);
-        AT_CUDA_CHECK(cudaMemsetAsync(fallbackHolder.data_ptr(), 0, needBytes, stream));
-        return reinterpret_cast<TileState*>(fallbackHolder.data_ptr());
+        fallbackStateHolder = at::empty({static_cast<int64_t>((needStateBytes + 3) / 4)}, opts);
+        fallbackCounterHolder = at::empty({static_cast<int64_t>((needCounterBytes + 3) / 4)}, opts);
+        AT_CUDA_CHECK(cudaMemsetAsync(fallbackStateHolder.data_ptr(), 0, needStateBytes, stream));
+        AT_CUDA_CHECK(cudaMemsetAsync(fallbackCounterHolder.data_ptr(), 0, needCounterBytes, stream));
+        outCounters = reinterpret_cast<int*>(fallbackCounterHolder.data_ptr());
+        return reinterpret_cast<TileState*>(fallbackStateHolder.data_ptr());
     }
 
-    if (found->capBytes < needBytes) {
+    if (found->capBytes < needStateBytes) {
         if (found->ptr != nullptr) {
             AT_CUDA_CHECK(cudaStreamSynchronize(stream));
             AT_CUDA_CHECK(cudaFree(found->ptr));
             found->ptr = nullptr;
             found->capBytes = 0;
         }
-        size_t allocBytes = (needBytes + 4095) & ~size_t(4095);
+        size_t allocBytes = (needStateBytes + 4095) & ~size_t(4095);
         AT_CUDA_CHECK(cudaMalloc(&found->ptr, allocBytes));
         AT_CUDA_CHECK(cudaMemsetAsync(found->ptr, 0, allocBytes, stream));
         found->capBytes = allocBytes;
@@ -1305,9 +1304,240 @@ static inline TileState* get_decoupled_states(
         found->gen = 1;
     }
 
+    if (found->counterCapBytes < needCounterBytes) {
+        if (found->counterPtr != nullptr) {
+            AT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            AT_CUDA_CHECK(cudaFree(found->counterPtr));
+            found->counterPtr = nullptr;
+            found->counterCapBytes = 0;
+        }
+        size_t allocCounterBytes = (needCounterBytes + 4095) & ~size_t(4095);
+        AT_CUDA_CHECK(cudaMalloc(&found->counterPtr, allocCounterBytes));
+        AT_CUDA_CHECK(cudaMemsetAsync(found->counterPtr, 0, allocCounterBytes, stream));
+        found->counterCapBytes = allocCounterBytes;
+    }
+
     genReady1 = found->gen * 2 + 1;
     found->gen += 1;
+    outCounters = found->counterPtr;
     return reinterpret_cast<TileState*>(found->ptr);
+}
+
+template <typename weight_t, int kNSteps, bool kAligned16, bool kExactVec, bool kBackward, bool kReverse>
+static inline int select_decoupled_warps(int device) {
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int> cache[kMaxCachedDevices];
+    if (device >= 0 && device < kMaxCachedDevices) {
+        const int cached = cache[device].load(std::memory_order_relaxed);
+        if (cached != 0) {
+            return cached;
+        }
+    }
+
+    int bestWarps = 16;
+    int bestActiveThreads = -1;
+    int bestBlocksPerSM = 0;
+
+    auto evaluate = [&](auto warpsTag) {
+        constexpr int kW = decltype(warpsTag)::value;
+        int blocksPerSM = 0;
+        const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocksPerSM,
+            scan_decoupled<weight_t, kNSteps, kW, kAligned16, kExactVec, kBackward, kReverse>,
+            kW * 32,
+            0
+        );
+        if (err == cudaSuccess && blocksPerSM > 0) {
+            const int activeThreads = blocksPerSM * kW * 32;
+            const bool candMultiBlock = (blocksPerSM >= 2);
+            const bool bestMultiBlock = (bestBlocksPerSM >= 2);
+            const bool better =
+                (activeThreads > bestActiveThreads) ||
+                (activeThreads == bestActiveThreads && candMultiBlock != bestMultiBlock && candMultiBlock) ||
+                (activeThreads == bestActiveThreads && candMultiBlock == bestMultiBlock && kW > bestWarps);
+            if (better) {
+                bestActiveThreads = activeThreads;
+                bestBlocksPerSM = blocksPerSM;
+                bestWarps = kW;
+            }
+        } else {
+            cudaGetLastError();
+        }
+    };
+
+    evaluate(std::integral_constant<int, 16>{});
+    evaluate(std::integral_constant<int, 24>{});
+    evaluate(std::integral_constant<int, 32>{});
+
+    if (device >= 0 && device < kMaxCachedDevices) {
+        cache[device].store(bestWarps, std::memory_order_relaxed);
+    }
+    return bestWarps;
+}
+
+template <typename weight_t, int kNSteps, int kNWarpsPerBlock, bool kAligned16, bool kExactVec, bool kBackward, bool kReverse, bool kSingleChunk>
+static inline int get_scan_active_blocks_per_sm(int device) {
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int> cache[kMaxCachedDevices];
+    if (device >= 0 && device < kMaxCachedDevices) {
+        const int cached = cache[device].load(std::memory_order_relaxed);
+        if (cached != 0) {
+            return cached;
+        }
+    }
+
+    int blocksPerSM = 0;
+    const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocksPerSM,
+        scan<weight_t, kNSteps, kNWarpsPerBlock, kAligned16, kExactVec, kBackward, kReverse, kSingleChunk>,
+        kNWarpsPerBlock * 32,
+        0
+    );
+    if (err != cudaSuccess || blocksPerSM <= 0) {
+        cudaGetLastError();
+        blocksPerSM = 2;
+    }
+
+    if (device >= 0 && device < kMaxCachedDevices) {
+        cache[device].store(blocksPerSM, std::memory_order_relaxed);
+    }
+    return blocksPerSM;
+}
+
+template <typename weight_t, typename torch_weight_t, int kTileSteps, bool kAligned16, bool kExactVec, bool kBackward, bool kReverse>
+static inline bool try_dispatch_decoupled_typed(
+    int device,
+    int sm_count,
+    cudaStream_t stream,
+    const at::Tensor& gates,
+    const at::Tensor& tokens,
+    const at::Tensor& out,
+    const void* output,
+    void* gateGradOut,
+    int64_t dim_stride,
+    int64_t num_seqs,
+    int seqlen,
+    int maxPaddedLen,
+    int scanActiveBlocksPerSM
+) {
+    const int kTileWarps = select_decoupled_warps<weight_t, kTileSteps, kAligned16, kExactVec, kBackward, kReverse>(device);
+    const int tileLen = kTileWarps * 32 * kTileSteps;
+    const int nTiles = (maxPaddedLen + tileLen - 1) / tileLen;
+
+    const int satBlocksPerSM = std::min(scanActiveBlocksPerSM, 2);
+    const int satWaveBlocks = std::max(1, sm_count * satBlocksPerSM);
+    const int64_t waves = (num_seqs + satWaveBlocks - 1) / satWaveBlocks;
+    const bool lowWaveUtil = (waves <= 2) && (num_seqs * 4 < waves * satWaveBlocks * 3);
+    const bool useDecoupled =
+        (nTiles >= 4) &&
+        (num_seqs <= 65535) &&
+        (num_seqs < satWaveBlocks || (lowWaveUtil && nTiles >= 8));
+
+    if (!useDecoupled) {
+        return false;
+    }
+
+    const size_t needStateBytes = static_cast<size_t>(num_seqs) * static_cast<size_t>(nTiles) * sizeof(TileState);
+    const size_t needCounterBytes = static_cast<size_t>(num_seqs) * sizeof(int);
+    at::Tensor fallbackStateHolder;
+    at::Tensor fallbackCounterHolder;
+    int genReady1 = 1;
+    int* tileCounters = nullptr;
+    TileState* allStates = get_decoupled_scratch(
+        device, stream, needStateBytes, needCounterBytes,
+        fallbackStateHolder, fallbackCounterHolder,
+        gates.options().dtype(at::kInt), genReady1, tileCounters
+    );
+
+    dim3 grid(static_cast<unsigned int>(nTiles), static_cast<unsigned int>(num_seqs));
+    const auto* gatesPtr = reinterpret_cast<const weight_t*>(gates.data_ptr<torch_weight_t>());
+    const auto* tokensPtr = reinterpret_cast<const weight_t*>(tokens.data_ptr<torch_weight_t>());
+    auto* outPtr = reinterpret_cast<weight_t*>(out.data_ptr<torch_weight_t>());
+    const auto* outputPtr = kBackward ? reinterpret_cast<const weight_t*>(output) : nullptr;
+    auto* gateGradPtr = kBackward ? reinterpret_cast<weight_t*>(gateGradOut) : nullptr;
+
+    if (kTileWarps == 32) {
+        scan_decoupled<weight_t, kTileSteps, 32, kAligned16, kExactVec, kBackward, kReverse><<<grid, 32 * 32, 0, stream>>>(
+            gatesPtr, tokensPtr, outPtr, outputPtr, gateGradPtr,
+            allStates, tileCounters, dim_stride, seqlen, nTiles, genReady1
+        );
+    } else if (kTileWarps == 24) {
+        scan_decoupled<weight_t, kTileSteps, 24, kAligned16, kExactVec, kBackward, kReverse><<<grid, 24 * 32, 0, stream>>>(
+            gatesPtr, tokensPtr, outPtr, outputPtr, gateGradPtr,
+            allStates, tileCounters, dim_stride, seqlen, nTiles, genReady1
+        );
+    } else {
+        scan_decoupled<weight_t, kTileSteps, 16, kAligned16, kExactVec, kBackward, kReverse><<<grid, 16 * 32, 0, stream>>>(
+            gatesPtr, tokensPtr, outPtr, outputPtr, gateGradPtr,
+            allStates, tileCounters, dim_stride, seqlen, nTiles, genReady1
+        );
+    }
+    return true;
+}
+
+template <typename weight_t, typename torch_weight_t, int kTileSteps, bool kAligned16, bool kExactVec>
+static inline bool try_dispatch_decoupled_dir(
+    int device,
+    int sm_count,
+    cudaStream_t stream,
+    const at::Tensor& gates,
+    const at::Tensor& tokens,
+    const at::Tensor& out,
+    const void* output,
+    void* gateGradOut,
+    int64_t dim_stride,
+    int64_t num_seqs,
+    int seqlen,
+    int maxPaddedLen,
+    bool reverse,
+    int& outFullWaveBlocks
+) {
+    constexpr int kVecElems = VecTraits<weight_t>::kVecElems;
+    auto queryFallbackBlocks = [&]() -> int {
+        if (maxPaddedLen <= 512 * kVecElems) {
+            if (output) {
+                return get_scan_active_blocks_per_sm<weight_t, kVecElems, 16, kAligned16, kExactVec, true, true, true>(device);
+            } else if (reverse) {
+                return get_scan_active_blocks_per_sm<weight_t, kVecElems, 16, kAligned16, kExactVec, false, true, true>(device);
+            } else {
+                return get_scan_active_blocks_per_sm<weight_t, kVecElems, 16, kAligned16, kExactVec, false, false, true>(device);
+            }
+        } else if constexpr (sizeof(weight_t) == 4) {
+            if (output) {
+                return get_scan_active_blocks_per_sm<weight_t, 2 * kVecElems, 8, kAligned16, kExactVec, true, true, false>(device);
+            } else if (reverse) {
+                return get_scan_active_blocks_per_sm<weight_t, 2 * kVecElems, 8, kAligned16, kExactVec, false, true, false>(device);
+            } else {
+                return get_scan_active_blocks_per_sm<weight_t, 2 * kVecElems, 8, kAligned16, kExactVec, false, false, false>(device);
+            }
+        } else if (output) {
+            return get_scan_active_blocks_per_sm<weight_t, 2 * kVecElems, 8, kAligned16, kExactVec, true, true, false>(device);
+        } else if (reverse) {
+            return get_scan_active_blocks_per_sm<weight_t, kVecElems, 16, kAligned16, kExactVec, false, true, false>(device);
+        } else {
+            return get_scan_active_blocks_per_sm<weight_t, kVecElems, 16, kAligned16, kExactVec, false, false, false>(device);
+        }
+    };
+
+    const int scanActiveBlocksPerSM = queryFallbackBlocks();
+    outFullWaveBlocks = std::max(1, sm_count * scanActiveBlocksPerSM);
+
+    if (output) {
+        return try_dispatch_decoupled_typed<weight_t, torch_weight_t, kTileSteps, kAligned16, kExactVec, true, true>(
+            device, sm_count, stream, gates, tokens, out, output, gateGradOut,
+            dim_stride, num_seqs, seqlen, maxPaddedLen, scanActiveBlocksPerSM
+        );
+    } else if (reverse) {
+        return try_dispatch_decoupled_typed<weight_t, torch_weight_t, kTileSteps, kAligned16, kExactVec, false, true>(
+            device, sm_count, stream, gates, tokens, out, nullptr, nullptr,
+            dim_stride, num_seqs, seqlen, maxPaddedLen, scanActiveBlocksPerSM
+        );
+    } else {
+        return try_dispatch_decoupled_typed<weight_t, torch_weight_t, kTileSteps, kAligned16, kExactVec, false, false>(
+            device, sm_count, stream, gates, tokens, out, nullptr, nullptr,
+            dim_stride, num_seqs, seqlen, maxPaddedLen, scanActiveBlocksPerSM
+        );
+    }
 }
 
 template <typename weight_t, typename torch_weight_t>
@@ -1374,27 +1604,36 @@ warpscan(
         DISPATCH_SCAN_ALIGN(weight_t, kVecElems, 8, true, aligned16, exactVec, grid, 256, stream,
             gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
     } else {
+        const int device = gates.get_device();
         const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-        constexpr int kTileWarps = 24;
         constexpr int kTileSteps = kVecElems;
-        constexpr int kTileLen = kTileWarps * 32 * kTileSteps; // 3072 fp32 / 6144 fp16
-        const int nTiles = (maxPaddedLen + kTileLen - 1) / kTileLen;
+        int fullWaveBlocks = 2 * sm_count;
 
-        if (num_seqs < 2 * sm_count && nTiles >= 4) {
-            const size_t needBytes = static_cast<size_t>(num_seqs) * static_cast<size_t>(nTiles) * sizeof(TileState);
-            at::Tensor fallbackHolder;
-            int genReady1 = 1;
-            TileState* allStates = get_decoupled_states(
-                gates.get_device(), stream, needBytes, fallbackHolder,
-                gates.options().dtype(at::kInt), genReady1);
-            dim3 grid(static_cast<unsigned int>(nTiles), static_cast<unsigned int>(num_seqs));
-            DISPATCH_DECOUPLED(weight_t, kTileSteps, kTileWarps, aligned16, exactVec, grid, stream,
-                gates, tokens, out, output, gateGradOut, allStates, dim_stride, seqlen, nTiles, genReady1, reverse);
+        bool launchedDecoupled = false;
+        if (exactVec) {
+            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, torch_weight_t, kTileSteps, true, true>(
+                device, sm_count, stream, gates, tokens, out, output, gateGradOut,
+                dim_stride, num_seqs, seqlen, maxPaddedLen, reverse, fullWaveBlocks
+            );
+        } else if (aligned16) {
+            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, torch_weight_t, kTileSteps, true, false>(
+                device, sm_count, stream, gates, tokens, out, output, gateGradOut,
+                dim_stride, num_seqs, seqlen, maxPaddedLen, reverse, fullWaveBlocks
+            );
+        } else {
+            launchedDecoupled = try_dispatch_decoupled_dir<weight_t, torch_weight_t, kTileSteps, false, false>(
+                device, sm_count, stream, gates, tokens, out, output, gateGradOut,
+                dim_stride, num_seqs, seqlen, maxPaddedLen, reverse, fullWaveBlocks
+            );
+        }
+
+        if (launchedDecoupled) {
+            return;
         } else if (maxPaddedLen <= 512 * kVecElems) {
             dim3 grid(static_cast<unsigned int>(num_seqs));
             DISPATCH_SCAN_ALIGN(weight_t, kVecElems, 16, true, aligned16, exactVec, grid, 512, stream,
                 gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
-        } else if ((maxPaddedLen <= 1024 * kVecElems) && (output != nullptr || num_seqs < 2 * sm_count)) {
+        } else if ((maxPaddedLen <= 1024 * kVecElems) && (num_seqs < fullWaveBlocks)) {
             dim3 grid(static_cast<unsigned int>(num_seqs));
             DISPATCH_SCAN_ALIGN(weight_t, 2 * kVecElems, 16, true, aligned16, exactVec, grid, 512, stream,
                 gates, tokens, out, output, gateGradOut, dim_stride, seqlen, reverse);
